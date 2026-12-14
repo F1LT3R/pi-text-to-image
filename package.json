@@ -1,6 +1,6 @@
 {
   "name": "pi-text-to-image",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Pi Coding Agent extension: generate images from text prompts via a local OpenAI-compatible FLUX endpoint (flux3-klein-5.6b on DGX Spark). Saves PNGs inside the workspace, up to 4 images generating concurrently.",
   "license": "MIT",
   "files": [
