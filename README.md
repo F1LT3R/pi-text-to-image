@@ -27,7 +27,7 @@
 | Parameter | Required | Default | Description |
 |-----------|:--------:|---------|-------------|
 | `prompt` | ✅ | — | Text description of the image. Be specific: subject, setting, lighting, style. 📝 |
-| `path` | — | `images/<slug>-<timestamp>.png` | Where the PNG lands, **inside the workspace** (relative or absolute). Omit for the default location. 📍 |
+| `path` | — | `images/<slug>-<timestamp>.png` | Where the image lands, **inside the workspace** (relative or absolute). Omit for the default location. 📍 |
 | `size` | — | `1024x1024` | Image size as `WIDTHxHEIGHT` (e.g. `"512x512"`, `"1024x1024"`). 📐 |
 | `seed` | — | — | Optional non-negative integer. Same prompt + seed reproduces the same image. 🎲 |
 
@@ -105,7 +105,7 @@ Images may **only** land inside the workspace:
 
 - 📂 Relative paths resolve against the working directory.
 - 🚫 Any destination that resolves outside the workspace (`..`, absolute paths escaping the root) is **rejected**.
-- 🖼️ The endpoint produces PNG: missing extensions get `.png` appended; non-PNG extensions are rejected.
+- 🖼️ The endpoint produces PNG or JPEG (sniffed by magic bytes): missing extensions get `.png` appended; a JPEG body landing on a `.png` path is saved as `.jpg`; other extensions are rejected.
 - 📁 Parent directories are created automatically (`images/foo/bar.png` just works).
 - 🕊️ Default name: `images/<prompt-slug>-<timestamp>.png` — no accidental overwrites.
 

@@ -114,8 +114,8 @@ function resolveDest(cwd: string, requested: string | undefined, prompt: string)
   const ext = extname(target).toLowerCase();
   if (ext === "") {
     target = `${target}.png`;
-  } else if (ext !== ".png") {
-    throw new Error(`this endpoint produces PNG — use a .png destination (got "${ext}")`);
+  } else if (ext !== ".png" && ext !== ".jpg") {
+    throw new Error(`use a .png or .jpg destination (got "${ext}")`);
   }
 
   if (existsSync(target) && statSync(target).isDirectory()) {
@@ -170,7 +170,8 @@ async function requestImage(
       return Buffer.from(item.b64_json, "base64");
     }
     if (typeof item.url === "string" && item.url.length > 0) {
-      const img = await fetch(item.url, { signal: controller.signal });
+      const imgUrl = new URL(item.url, CONFIG.endpoint).toString();
+      const img = await fetch(imgUrl, { signal: controller.signal });
       if (!img.ok) throw new Error(`failed to download ${item.url} (HTTP ${img.status})`);
       return Buffer.from(await img.arrayBuffer());
     }
@@ -333,18 +334,20 @@ export default function (pi: ExtensionAPI) {
 
       try {
         const buf = await run;
-        mkdirSync(dirname(dest), { recursive: true });
-        writeFileSync(dest, buf);
+        const isJpeg = buf.length > 2 && buf[0] === 0xff && buf[1] === 0xd8;
+        const finalDest = isJpeg && dest.endsWith(".png") ? dest.slice(0, -4) + ".jpg" : dest;
+        mkdirSync(dirname(finalDest), { recursive: true });
+        writeFileSync(finalDest, buf);
         const elapsedSeconds = Math.round(((Date.now() - started) / 1000) * 10) / 10;
         return {
           content: [
             {
               type: "text" as const,
-              text: `✅ Saved ${size} PNG to ${dest} (${formatBytes(buf.length)}, ${elapsedSeconds}s via ${CONFIG.model}${seed !== undefined ? `, seed ${seed}` : ""}). Use the image_describe tool on this path to view/verify the image.`,
+              text: `✅ Saved ${size} ${isJpeg ? "JPEG" : "PNG"} to ${finalDest} (${formatBytes(buf.length)}, ${elapsedSeconds}s via ${CONFIG.model}${seed !== undefined ? `, seed ${seed}` : ""}). Use the image_describe tool on this path to view/verify the image.`,
             },
           ],
           details: {
-            path: dest,
+            path: finalDest,
             width: Number(sizeMatch[1]),
             height: Number(sizeMatch[2]),
             bytes: buf.length,

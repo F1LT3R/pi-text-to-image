@@ -13,3 +13,5 @@ All notable changes to this project are documented here.
 
 - Concurrency: the endpoint now serves up to four images at once, so the strict FIFO serial queue is replaced by a concurrency limiter capped at 4 (configurable); excess calls still queue FIFO with position reporting.
 - Default image size is now `1024x1024`.
+- Relative `url` responses from the endpoint are resolved against the endpoint origin (sglang returns `/v1/images/<id>/content` when no `response_format` is sent).
+- Output format is sniffed by magic bytes: a JPEG body is saved with a `.jpg` extension instead of masquerading as `.png`.
