@@ -1,43 +1,20 @@
-/**
- * pi-text-to-image 🖼️🤖
- *
- * Pi Coding Agent extension: generate images from text prompts via a local
- * OpenAI-compatible FLUX endpoint, and save the PNG inside the workspace.
- *
- * Agent-controllable:  prompt · path (workspace-only) · size
- * Operator-configured: endpoint · model · apiKey · defaults (see CONFIG / env)
- *
- * The endpoint generates ONE image at a time, so every request is serialized
- * through an in-process FIFO queue.
- */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 
-// ---------------------------------------------------------------------------
-// Setup configuration — operator-controlled. The agent CANNOT change these.
-// Each value can be overridden with an environment variable.
-// ---------------------------------------------------------------------------
 const CONFIG = {
-  /** OpenAI-compatible /images/generations endpoint */
   endpoint:
     process.env.TEXT_TO_IMAGE_ENDPOINT ??
-    "http://192.168.0.110:8002/v1/images/generations",
-  /** Model served at the endpoint — fixed at setup time, not an agent parameter */
-  model: process.env.TEXT_TO_IMAGE_MODEL ?? "flux2-klein-4b",
-  /** Optional; sent as "Authorization: Bearer <key>" when non-empty */
+    "http://spark-two:30010/v1/images/generations",
+  model: process.env.TEXT_TO_IMAGE_MODEL ?? "flux3-klein-5.6b",
   apiKey: process.env.TEXT_TO_IMAGE_API_KEY ?? "",
-  /** Size used when the agent does not pass one (WIDTHxHEIGHT) */
-  defaultSize: process.env.TEXT_TO_IMAGE_DEFAULT_SIZE ?? "1280x720",
-  /** Per-request timeout in seconds */
+  defaultSize: process.env.TEXT_TO_IMAGE_DEFAULT_SIZE ?? "1024x1024",
   timeoutSeconds: Number(process.env.TEXT_TO_IMAGE_TIMEOUT_SECONDS ?? 300),
+  maxConcurrent: Number(process.env.TEXT_TO_IMAGE_MAX_CONCURRENT ?? 4),
 };
 
-// ---------------------------------------------------------------------------
-// Tool parameters — everything the agent is allowed to control
-// ---------------------------------------------------------------------------
 export const textToImageSchema = Type.Object({
   prompt: Type.String({
     description:
@@ -55,37 +32,44 @@ export const textToImageSchema = Type.Object({
   size: Type.Optional(
     Type.String({
       description:
-        `Image size as WIDTHxHEIGHT (e.g. "1280x720", "512x512"). ` +
+        `Image size as WIDTHxHEIGHT (e.g. "1024x1024", "512x512"). ` +
         `Default: ${CONFIG.defaultSize}.`,
+    }),
+  ),
+  seed: Type.Optional(
+    Type.Integer({
+      description:
+        "Optional deterministic seed — the same prompt + seed reproduces the same image.",
     }),
   ),
 });
 
 export type TextToImageInput = Static<typeof textToImageSchema>;
 
-// ---------------------------------------------------------------------------
-// FIFO queue — the endpoint handles one image at a time
-// ---------------------------------------------------------------------------
-let chain: Promise<unknown> = Promise.resolve();
-let pending = 0; // items that entered the queue and have not finished
+let active = 0;
+let pending = 0;
+const waiters: Array<() => void> = [];
 
 function enqueue<T>(fn: () => Promise<T>): { run: Promise<T>; position: number } {
-  const position = pending; // how many images are ahead of this one
+  const position = pending;
   pending += 1;
-  const run = chain.then(() => fn());
-  const done = run.finally(() => {
-    pending = Math.max(0, pending - 1);
-  });
-  chain = done.then(
-    () => undefined,
-    () => undefined, // a failed item must never clog the queue
-  );
+  const run = (async () => {
+    if (active >= CONFIG.maxConcurrent) {
+      await new Promise<void>((res) => waiters.push(res));
+    }
+    active += 1;
+    try {
+      return await fn();
+    } finally {
+      active -= 1;
+      pending = Math.max(0, pending - 1);
+      const next = waiters.shift();
+      if (next) next();
+    }
+  })();
   return { run, position };
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function slugify(text: string, max = 32): string {
   const slug = text
     .toLowerCase()
@@ -108,14 +92,10 @@ function formatBytes(bytes: number): string {
     : `${Math.round(bytes / 102.4) / 10} KB`;
 }
 
-/**
- * Resolve the destination and enforce the workspace boundary:
- * the image may ONLY land inside the workspace.
- */
 function resolveDest(cwd: string, requested: string | undefined, prompt: string): string {
   let target: string;
   if (requested !== undefined) {
-    const raw = requested.trim().replace(/^@/, ""); // tolerate "@path" prefixes
+    const raw = requested.trim().replace(/^@/, "");
     if (raw.length === 0) {
       throw new Error(
         'destination "path" is empty — pass a file path inside the workspace, or omit it for the default location',
@@ -144,12 +124,12 @@ function resolveDest(cwd: string, requested: string | undefined, prompt: string)
   return target;
 }
 
-/**
- * Call the endpoint once and return the raw PNG bytes.
- * `signal` (the agent's abort signal) and the per-request timeout are
- * combined into one AbortController.
- */
-async function requestImage(prompt: string, size: string, signal?: AbortSignal): Promise<Buffer> {
+async function requestImage(
+  prompt: string,
+  size: string,
+  seed: number | undefined,
+  signal?: AbortSignal,
+): Promise<Buffer> {
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(new Error("timeout")),
@@ -161,10 +141,13 @@ async function requestImage(prompt: string, size: string, signal?: AbortSignal):
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (CONFIG.apiKey) headers.Authorization = `Bearer ${CONFIG.apiKey}`;
 
+    const body: Record<string, unknown> = { model: CONFIG.model, prompt, size };
+    if (seed !== undefined) body.seed = seed;
+
     const res = await fetch(CONFIG.endpoint, {
       method: "POST",
       headers,
-      body: JSON.stringify({ model: CONFIG.model, prompt, size }),
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -172,7 +155,6 @@ async function requestImage(prompt: string, size: string, signal?: AbortSignal):
       try {
         body = (await res.text()).slice(0, 500);
       } catch {
-        /* no body */
       }
       throw new Error(
         `endpoint returned HTTP ${res.status} ${res.statusText}${body ? ` — ${body}` : ""}`,
@@ -205,9 +187,6 @@ async function requestImage(prompt: string, size: string, signal?: AbortSignal):
   }
 }
 
-// ---------------------------------------------------------------------------
-// Extension entry point
-// ---------------------------------------------------------------------------
 export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "text_to_image",
@@ -216,7 +195,8 @@ export default function (pi: ExtensionAPI) {
       "Generate an image from a text prompt using the local FLUX endpoint and save the PNG to the workspace.",
       `Model ${CONFIG.model} is fixed at setup time and cannot be changed by the agent.`,
       "The destination must stay inside the workspace; relative paths resolve against the working directory.",
-      "The endpoint generates one image at a time; concurrent calls are queued automatically (FIFO).",
+      `Up to ${CONFIG.maxConcurrent} images generate concurrently; calls beyond that are queued automatically (FIFO).`,
+      "An optional seed makes generation deterministic — same prompt + seed reproduces the same image.",
       "Returns the absolute path of the saved PNG. No pixels reach the main model — use the image_describe tool on the returned path to view or verify the image.",
     ].join(" "),
     promptSnippet:
@@ -226,8 +206,6 @@ export default function (pi: ExtensionAPI) {
       "After text_to_image returns a path, use image_describe on that path (with a prompt describing what to check) to verify the image matches the prompt before reporting it as done.",
     ],
     parameters: textToImageSchema,
-    // ------------------------------------------------------------------ TUI
-    // Show the requested image text (prompt) when the tool is called.
     renderCall(args: any, theme: any, context: any) {
       const text = (context?.lastComponent as Text | undefined) ?? new Text("", 0, 0);
       const prompt = typeof args?.prompt === "string" ? args.prompt : "";
@@ -239,12 +217,19 @@ export default function (pi: ExtensionAPI) {
       if (typeof args?.size === "string" && args.size) {
         content += theme.fg("dim", ` (${args.size})`);
       }
+      if (typeof args?.seed === "number") {
+        content += theme.fg("dim", ` seed=${args.seed}`);
+      }
       text.setText(content);
       return text;
     },
     renderResult(result: any, { expanded, isPartial }: any, theme: any, _context: any) {
       if (isPartial) {
-        return new Text(theme.fg("warning", "⏳ Generating… (queued: one image at a time)"), 0, 0);
+        return new Text(
+          theme.fg("warning", `⏳ Generating… (up to ${CONFIG.maxConcurrent} at a time)`),
+          0,
+          0,
+        );
       }
       const details = result?.details as
         | {
@@ -286,8 +271,6 @@ export default function (pi: ExtensionAPI) {
       onUpdate: ((partial: unknown) => void) | undefined,
       ctx: { cwd?: string } | undefined,
     ) {
-      // Failures are returned as plain tool results (image-relay convention)
-      // so the agent can read the message and self-correct.
       const err = (text: string) => ({
         content: [{ type: "text" as const, text }],
         details: { error: text },
@@ -298,6 +281,14 @@ export default function (pi: ExtensionAPI) {
         return err('text_to_image: missing required parameter "prompt".');
       }
 
+      let seed: number | undefined;
+      if (params?.seed !== undefined) {
+        if (!Number.isInteger(params.seed) || params.seed < 0) {
+          return err(`text_to_image: seed must be a non-negative integer (got "${params.seed}").`);
+        }
+        seed = params.seed;
+      }
+
       const sizeRaw =
         typeof params?.size === "string" && params.size.trim().length > 0
           ? params.size.trim()
@@ -305,7 +296,7 @@ export default function (pi: ExtensionAPI) {
       const sizeMatch = /^(\d{3,5})x(\d{3,5})$/i.exec(sizeRaw);
       if (!sizeMatch) {
         return err(
-          `text_to_image: invalid size "${sizeRaw}" (expected WIDTHxHEIGHT, e.g. "1280x720").`,
+          `text_to_image: invalid size "${sizeRaw}" (expected WIDTHxHEIGHT, e.g. "1024x1024").`,
         );
       }
       const size = `${sizeMatch[1]}x${sizeMatch[2]}`;
@@ -328,13 +319,13 @@ export default function (pi: ExtensionAPI) {
       });
 
       const started = Date.now();
-      const { run, position } = enqueue(() => requestImage(prompt, size, signal));
-      if (position > 0) {
+      const { run, position } = enqueue(() => requestImage(prompt, size, seed, signal));
+      if (position >= CONFIG.maxConcurrent) {
         onUpdate?.({
           content: [
             {
               type: "text" as const,
-              text: `⏳ ${position} image(s) ahead in the queue — waiting…`,
+              text: `⏳ ${position} image(s) ahead — the endpoint is at its ${CONFIG.maxConcurrent}-image limit, waiting…`,
             },
           ],
         });
@@ -349,7 +340,7 @@ export default function (pi: ExtensionAPI) {
           content: [
             {
               type: "text" as const,
-              text: `✅ Saved ${size} PNG to ${dest} (${formatBytes(buf.length)}, ${elapsedSeconds}s via ${CONFIG.model}). Use the image_describe tool on this path to view/verify the image.`,
+              text: `✅ Saved ${size} PNG to ${dest} (${formatBytes(buf.length)}, ${elapsedSeconds}s via ${CONFIG.model}${seed !== undefined ? `, seed ${seed}` : ""}). Use the image_describe tool on this path to view/verify the image.`,
             },
           ],
           details: {
@@ -358,6 +349,7 @@ export default function (pi: ExtensionAPI) {
             height: Number(sizeMatch[2]),
             bytes: buf.length,
             model: CONFIG.model,
+            seed,
             queuePosition: position,
             elapsedSeconds,
           },
