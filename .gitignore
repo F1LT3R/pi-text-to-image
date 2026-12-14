@@ -4,3 +4,15 @@ images/
 # Pi agent state — session backups untracked by default; opt-in via manual .gitignore removal
 .pi/
 .DS_Store
+.prompts/
+.patches/
+.tmp/
+.notes/
+.secrets/
+.cache/
+.store/
+.worktrees/
+.triage/
+.mesh/
+patches/
+tmp/
